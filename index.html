@@ -874,5 +874,167 @@ html,body{touch-action:none;-webkit-touch-callout:none;-webkit-user-select:none;
 })();
 </script>
 
+<script id="bfd-guard">
+/* Blobfisch Destructor - admin-signed bans (in every build).
+   The admin build writes a signed ban list into the cloud variable "☁ Admin". Every client checks the Ed25519
+   signature with the public key below, then silently drops cloud packets of banned players (they vanish, their
+   shots never spawn here, so they can't hurt this player). A banned player's own client shows the ban screen.
+   Old or modified clients ignore all of this: the protection lives in the honest clients. */
+(() => {
+  'use strict';
+  const PUB = '2QTQyT3w8P32Bc_MxccnDSpmPDAEJtvbJxT7RbN8S5w';
+  const ADMIN = !!window.BFD_ADMIN_BUILD;
+  const VAR = '☁ Admin';
+  const CH = '`0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-.'; // costume names of the ☁ sprite, in order
+  const LS_STATE = 'bfd-admin-state', LS_BAN = 'bfd-ban';
+  const vm = window.vm;
+  if (!vm) return;
+
+  const ls = {
+    get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  };
+  const b64u = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+
+  // player packet: pairs of digits = costume number, costume 1 ends a field (inverse of the ☁ sprite's Encode)
+  const decodePacket = (v) => {
+    v = String(v); const f = []; let cur = '';
+    for (let i = 0; i + 1 < v.length; i += 2) {
+      const n = +v.substr(i, 2);
+      if (n === 1) { f.push(cur); cur = ''; } else if (n > 1 && n <= CH.length) cur += CH[n - 1];
+    }
+    return f;
+  };
+  const encodePacket = (fields) => {
+    let s = '';
+    for (const f of fields) { for (const ch of String(f)) { const i = CH.indexOf(ch); if (i > 0) s += String(i + 1).padStart(2, '0'); } s += '01'; }
+    return s;
+  };
+  // signed blob <-> cloud digits: '1' + 3 digits per byte (the server only accepts digit strings)
+  const toDigits = (b) => '1' + Array.from(b, (x) => String(x).padStart(3, '0')).join('');
+  const fromDigits = (s) => {
+    s = String(s);
+    if (s[0] !== '1' || (s.length - 1) % 3 || s.length > 90000) return null;
+    const out = new Uint8Array((s.length - 1) / 3);
+    for (let i = 0; i < out.length; i++) { const n = +s.substr(1 + 3 * i, 3); if (!(n >= 0 && n < 256)) return null; out[i] = n; }
+    return out;
+  };
+
+  const keyP = (crypto.subtle ? crypto.subtle.importKey('raw', b64u(PUB), { name: 'Ed25519' }, false, ['verify']) : Promise.reject())
+    .catch(() => null); // no Ed25519 in this browser: ignore admin messages
+  const verify = async (value) => {
+    const b = fromDigits(value);
+    if (!b || b.length < 66) return null;
+    const k = await keyP; if (!k) return null;
+    const msg = b.subarray(0, b.length - 64), sig = b.subarray(b.length - 64);
+    if (!(await crypto.subtle.verify('Ed25519', k, sig, msg))) return null;
+    try { const s = JSON.parse(new TextDecoder().decode(msg)); return s && s.v === 1 && Array.isArray(s.b) ? s : null; } catch (e) { return null; }
+  };
+
+  // ---- state: newest valid signed list wins (replayed older lists are ignored)
+  let state = ls.get(LS_STATE) || { v: 1, t: 0, b: [] };
+  const banned = new Map(), drones = new Set();
+  const rebuild = () => {
+    banned.clear(); drones.clear(); const now = Date.now();
+    for (const [n, i, until, reason] of state.b) if (until > now) banned.set(n + '#' + i, { until, reason });
+    for (const [n, i] of state.d || []) drones.add(n + '#' + i);   // admin drones are only meant for the hunted player
+  };
+  rebuild();
+  const isBanned = (name, id) => banned.has(name + '#' + id);
+  const listeners = [];
+
+  const stageVar = (name) => {
+    const st = vm.runtime.getTargetForStage(); if (!st) return undefined;
+    for (const v of Object.values(st.variables)) if (v.name === name) return v.value;
+  };
+  const me = () => ({ name: vm.runtime.ioDevices.userData._username, id: String(stageVar('@ID')) });
+
+  // ---- ban screen (only the banned player sees it)
+  let blocked = false;
+  const fmt = (t) => new Date(t).toLocaleString('de-DE', { dateStyle: 'medium', timeStyle: 'short' });
+  const showBan = (until, reason) => {
+    if (blocked) return; blocked = true;
+    ls.set(LS_BAN, { until, reason });
+    try { vm.stopAll(); } catch (e) {}
+    vm.greenFlag = () => {}; vm.start = () => {};
+    vm.runtime.ioDevices.cloud.requestUpdateVariable = () => {};
+    const css = document.createElement('style');
+    css.textContent = `
+#bfd-ban{position:fixed;inset:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;overflow:hidden;
+  background:radial-gradient(ellipse at center,#2a0000 0%,#070000 70%);color:#ff3b3b;
+  font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;text-align:center;cursor:default;user-select:none}
+#bfd-ban::before{content:"";position:absolute;inset:0;pointer-events:none;
+  background:repeating-linear-gradient(0deg,rgba(255,0,0,.06) 0 1px,transparent 1px 3px);animation:bfdbScan 6s linear infinite}
+#bfd-ban::after{content:"";position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 160px rgba(255,0,0,.35);animation:bfdbPulse 2.4s ease-in-out infinite}
+#bfd-ban .box{position:relative;padding:28px 24px;max-width:min(640px,92vw)}
+#bfd-ban .ico{width:clamp(64px,13vw,104px);height:auto;filter:drop-shadow(0 0 18px #f00)}
+#bfd-ban h1{margin:10px 0 6px;font-size:clamp(38px,11vw,92px);letter-spacing:.12em;font-weight:900;color:#fff;
+  text-shadow:0 0 12px #f00,0 0 40px #a00;animation:bfdbGlitch 3s steps(1) infinite}
+#bfd-ban .sub{font-size:clamp(14px,3.6vw,18px);color:#ffb3b3;margin:0 0 22px;letter-spacing:.04em}
+#bfd-ban .grid{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;text-align:left;margin:0 auto;width:max-content;max-width:100%;
+  border:1px solid #ff3b3b66;background:#14000099;padding:14px 18px;font-size:clamp(12px,3.2vw,15px)}
+#bfd-ban .grid b{color:#ff6b6b;font-weight:700} #bfd-ban .grid span{color:#fff;word-break:break-all}
+#bfd-ban .foot{margin-top:22px;font-size:12px;color:#ff9a9a99;letter-spacing:.08em}
+@keyframes bfdbScan{to{background-position:0 300px}}
+@keyframes bfdbPulse{50%{box-shadow:inset 0 0 220px rgba(255,0,0,.55)}}
+@keyframes bfdbGlitch{0%,92%,100%{transform:none}93%{transform:translate(-3px,1px) skewX(-6deg)}95%{transform:translate(3px,-1px)}97%{transform:translate(-1px,0) skewX(4deg)}}
+@media (prefers-reduced-motion:reduce){#bfd-ban *,#bfd-ban::before,#bfd-ban::after{animation:none!important}}`;
+    const el = document.createElement('div');
+    el.id = 'bfd-ban'; el.setAttribute('role', 'alertdialog'); el.setAttribute('aria-label', 'Gesperrt');
+    const m = me();
+    el.innerHTML = `<div class="box"><svg class="ico" viewBox="0 0 100 100" aria-hidden="true"><polygon points="30,3 70,3 97,30 97,70 70,97 30,97 3,70 3,30" fill="#d40000" stroke="#ff5050" stroke-width="4"/><rect x="22" y="42" width="56" height="16" rx="3" fill="#fff"/></svg><h1>GESPERRT</h1>
+<p class="sub">Ein Admin hat dich aus Blobfisch Destructor entfernt.</p>
+<div class="grid"><b>GRUND</b><span></span><b>SPIELER</b><span></span><b>GESPERRT BIS</b><span></span></div>
+<div class="foot">BLOBFISCH DESTRUCTOR · ADMIN-SYSTEM</div></div>`;
+    const sp = el.querySelectorAll('.grid span');
+    sp[0].textContent = reason || 'Cheats / veränderte Spielversion';
+    sp[1].textContent = m.name + (m.id && m.id !== 'undefined' ? ' #' + m.id : '');
+    sp[2].textContent = fmt(until);
+    document.head.appendChild(css); document.body.appendChild(el);
+    for (const ev of ['keydown', 'keyup', 'mousedown', 'touchstart']) window.addEventListener(ev, (e) => e.stopImmediatePropagation(), true);
+  };
+  const checkSelf = () => {
+    if (ADMIN || blocked) return;
+    const old = ls.get(LS_BAN);
+    if (old && old.until > Date.now()) return showBan(old.until, old.reason);
+    const m = me(), b = banned.get(m.name + '#' + m.id);
+    if (b) showBan(b.until, b.reason);
+  };
+
+  const apply = (s) => {
+    if (!(s.t > state.t) || s.t > Date.now() + 10 * 60e3) return; // older replay, or a clock far in the future
+    state = s; ls.set(LS_STATE, s); rebuild(); checkSelf();
+    for (const f of listeners) f(state);
+  };
+  let lastRaw = '';
+  const onAdminVar = (value) => {
+    if (value === lastRaw) return; lastRaw = value;
+    verify(value).then((s) => s && apply(s), () => {});
+  };
+
+  // ---- incoming cloud traffic
+  const post = vm.postIOData.bind(vm);
+  vm.postIOData = (device, data) => {
+    if (device === 'cloud' && data && data.varUpdate) {
+      const { name, value } = data.varUpdate;
+      if (name === VAR) { onAdminVar(value); return; }
+      if (blocked) return;
+      if (/^☁ Cloud\d$/.test(name)) {
+        const f = decodePacket(value);
+        if (window.BFD.onPacket) try { window.BFD.onPacket(f, name); } catch (e) { console.error(e); }
+        if (!ADMIN && f.length > 4 && (isBanned(f[1], f[4]) || drones.has(f[1] + '#' + f[4]))) return;
+      }
+    }
+    return post(device, data);
+  };
+
+  checkSelf();
+  setInterval(checkSelf, 2000);
+
+  window.BFD = { PUB, VAR, decodePacket, encodePacket, post, toDigits, fromDigits, verify, apply, isBanned, me, stageVar,
+    get state() { return state; }, onState: (f) => listeners.push(f), onPacket: null };
+})();
+
+</script>
 </body>
 </html>
